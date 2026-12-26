@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<title>For You</title>
+<meta name="claude:search" content="A blue hydrangea bouquet drawn entirely in zeros and ones, standing on a black reflective surface, with a floating gift tag that reads For You. The digits assemble into flowers on load; drag or use the arrow keys to turn the bouquet. ASCII art, binary art, 3D WebGL flower animation, digital greeting card.">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas {
+    display: block; position: fixed; inset: 0; width: 100%; height: 100%;
+    cursor: grab; touch-action: none; outline: none;
+  }
+  canvas:active { cursor: grabbing; }
+  canvas:focus-visible { box-shadow: inset 0 0 0 2px #7fa4ff; }
+  #fallback {
+    position: fixed; inset: 0; display: grid; place-items: center; padding: 2rem;
+    color: #cfdcff; font: 1.1rem/1.5 Georgia, serif; text-align: center;
+  }
+  #fallback[hidden] { display: none; }
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" role="img"
+  aria-label="A bouquet of blue hydrangeas drawn entirely in zeros and ones, reflected on a black surface, with a floating tag that reads: For You. Drag or use the left and right arrow keys to turn it."></canvas>
+<p id="fallback" hidden>This bouquet needs WebGL 2. Open it in a current version of Chrome, Edge, Firefox or Safari.</p>
+
+<script>
+(() => {
+'use strict';
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+if (!gl) { canvas.hidden = true; document.getElementById('fallback').hidden = false; return; }
+
+/* ───────────── small maths ───────────── */
+const TAU = Math.PI * 2;
+const { sin, cos, abs, min, max, sqrt, PI, ceil, round } = Math;
+const clamp = (x, a = 0, b = 1) => min(b, max(a, x));
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const add = (a, b, s = 1) => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+const sub = (a, b) => add(a, b, -1);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => { const l = sqrt(dot(a, a)) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const mix3 = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+const scale3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const hex = h => [(h >> 16 & 255) / 255, (h >> 8 & 255) / 255, (h & 255) / 255];
+
+let rngState = 1;
+const seedRandom = s => { rngState = s; };
+const rnd = () => {                       // mulberry32: the same bouquet every visit
+  rngState = rngState + 0x6D2B79F5 | 0;
+  let t = Math.imul(rngState ^ rngState >>> 15, 1 | rngState);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+const rand = (a, b) => a + (b - a) * rnd();
+
+const mul = (a, b) => {                   // column-major 4x4
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+  return o;
+};
+const perspective = (t, aspect, n, f) => new Float32Array([
+  1 / (t * aspect), 0, 0, 0, 0, 1 / t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]);
+const lookAt = (e, c) => {
+  const z = norm(sub(e, c)), x = norm(cross([0, 1, 0], z)), y = cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0,
+    -dot(x, e), -dot(y, e), -dot(z, e), 1]);
+};
+const model = (ry, rz, t) => {
+  const cy = cos(ry), sy = sin(ry), cz = cos(rz), sz = sin(rz);
+  return new Float32Array([cy * cz, sz, -sy * cz, 0, -cy * sz, cz, sy * sz, 0, sy, 0, cy, 0, t[0], t[1], t[2], 1]);
+};
+
+/* ───────────── palette ───────────── */
+const BLUES = [                           // [petal base, petal edge]
+  [hex(0x1436c8), hex(0x6f9dff)],         // cobalt
+  [hex(0x2a49dc), hex(0x9db8ff)],         // cornflower
+  [hex(0x0f56d4), hex(0x74c0ff)],         // sky
+  [hex(0x3b3fd6), hex(0xa9a8ff)],         // periwinkle
+];
+const PEARL = hex(0xf2f5ff), LEAF = hex(0x1c6a55), LEAF_LIT = hex(0x6fc79b);
+const STEM = hex(0x3c9a6c), PAPER = hex(0x8b9cc9), RIBBON = hex(0xdfe8ff);
+const TAG_FIELD = hex(0x22356f), TAG_EDGE = hex(0x9db6ff);
+
+/* ───────────── geometry collector ─────────────
+   Glyphs are what you see. Solids are only ever painted black: they give
+   petals a body so that near ones hide far ones.                         */
+const GF = 15, SF = 7;
+class Shape {
+  constructor() { this.g = []; this.s = []; }
+  glyph(p, n, col, o, delay, size = 1) {
+    this.g.push(p[0], p[1], p[2], n[0], n[1], n[2], col[0], col[1], col[2], o[0], o[1], o[2], delay, rnd(), size);
+  }
+  tri(a, b, c, o, d) { for (const p of [a, b, c]) this.s.push(p[0], p[1], p[2], o[0], o[1], o[2], d); }
+  /* f(u,v)->point, u in 0..1, v in -1..1 */
+  patch(f, nu, nv, o, d) {
+    let prev = null;
+    for (let i = 0; i <= nu; i++) {
+      const row = [];
+      for (let j = 0; j <= nv; j++) row.push(f(i / nu, j / nv * 2 - 1));
+      if (prev) for (let j = 0; j < nv; j++) {
+        this.tri(prev[j], row[j], prev[j + 1], o, d);
+        this.tri(prev[j + 1], row[j], row[j + 1], o, d);
+      }
+      prev = row;
+    }
+  }
+  ball(c, r, d, sy = 1) {
+    this.patch((u, v) => {
+      const a = u * TAU, b = v * PI / 2;
+      return [c[0] + r * cos(b) * cos(a), c[1] + r * sy * sin(b), c[2] + r * cos(b) * sin(a)];
+    }, 14, 8, c, d);
+  }
+}
+const normalOf = (f, u, v) => {
+  const e = 0.02, p = f(u, v);
+  return norm(cross(sub(f(u + e, v), p), sub(f(u, v + e), p)));
+};
+
+/* ───────────── the bouquet ───────────── */
+const KNOT_Y = 0.66;
+const HEADS = (() => {
+  const h = [{ c: [0.03, 2.74, 0], r: 0.62, tone: 1 }];
+  const tone1 = [2, 0, 3, 1, 0], tone2 = [0, 3, 1, 2, 0, 1, 3];
+  for (let i = 0; i < 5; i++) {
+    const a = (i + 0.18) / 5 * TAU;
+    h.push({ c: [cos(a) * 0.76, 2.3 + 0.06 * sin(i * 2.4), sin(a) * 0.76], r: 0.6 + 0.03 * sin(i * 1.7), tone: tone1[i] });
+  }
+  for (let i = 0; i < 7; i++) {
+    const a = (i + 0.75) / 7 * TAU;
+    h.push({ c: [cos(a) * 1.03, 1.72 + 0.06 * cos(i * 2.1), sin(a) * 1.03], r: 0.55 + 0.03 * cos(i * 1.3), tone: tone2[i] });
+  }
+  return h;
+})();
+
+function floret(S, g, head, n, R, tone, delay, high) {
+  const ref = abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const t = norm(cross(ref, n)), b = cross(n, t);
+  const depth = high ? rand(0.04, 0.1) : rand(-0.11, -0.05), c = add(head.c, n, head.r * (0.93 + depth));
+  const L = R * rand(0.92, 1.08), roll = rnd() * TAU;
+  const light = (high ? 1.55 : 0.62) * rand(0.92, 1.08);
+  const [base, edge] = BLUES[tone];
+  for (let k = 0; k < 4; k++) {
+    const a = roll + k * PI / 2 + rand(-0.07, 0.07);
+    const d = add(scale3(t, cos(a)), b, sin(a)), s = cross(n, d), lift = (k & 1) * 0.03, own = light * (k & 1 ? 1.08 : 0.84);
+    const wide = u => L * 0.47 * Math.pow(max(0, sin(PI * Math.pow(clamp(u), 1.12))), 0.6);
+    const f = (u, v) => {
+      const p = add(add(c, d, u * L), s, v * wide(u));
+      return add(p, n, lift + L * (0.16 * u - 0.24 * u * u + 0.12 * v * v * u));
+    };
+    S.patch(f, 4, 2, head.c, delay);
+    const nu = max(2, round(L * 0.8 / (g * 0.84)));
+    for (let i = 0; i < nu; i++) {
+      const u = mix(0.2, 0.93, i / (nu - 1)), w = wide(u), nv = max(1, round(2 * w / (g * 0.72)));
+      for (let j = 0; j < nv; j++) {
+        const v = nv === 1 ? 0 : mix(-0.86, 0.86, j / (nv - 1));
+        const body = smooth(0.16, 0.72, u), tip = smooth(0.74, 0.95, u), side = abs(v) > 0.8 && nv > 3 && u < 0.86 ? 0.66 : 1;
+        const pn = norm(cross(sub(f(u + 0.03, v), f(u, v)), sub(f(u, v + 0.03), f(u, v))));
+        const facing = dot(pn, n) < 0 ? scale3(pn, -1) : pn;
+        const col = scale3(mix3(base, edge, high ? body * 0.5 + tip * 0.45 : body * 0.3), own * side * mix(0.6, 1.05, body));
+        S.glyph(f(u, v), norm(add(facing, n, 0.8)), col, head.c, delay + rnd() * 0.25);
+      }
+    }
+  }
+  S.glyph(add(c, n, 0.035), n, scale3(PEARL, 1.1), head.c, delay + 0.4, 1.15);
+}
+
+function buildBouquet(g) {
+  seedRandom(20);
+  const S = new Shape();
+
+  HEADS.forEach((h, hi) => {
+    const delay = 1.1 + hi * 0.1, axis = norm(sub(h.c, [0, 1.35, 0]));
+    S.ball(h.c, h.r * 0.84, delay);
+    const N = 74, tops = [], golden = PI * (3 - sqrt(5)), spin = rnd() * TAU;
+    for (let i = 0; i < N; i++) {
+      const y = 1 - 2 * (i + 0.5) / N, r = sqrt(1 - y * y), a = i * golden + spin;
+      const n = norm([r * cos(a) + rand(-0.07, 0.07), y + rand(-0.07, 0.07), r * sin(a) + rand(-0.07, 0.07)]);
+      if (dot(n, axis) < -0.6) continue;
+      const p = add(h.c, n, h.r);
+      if (HEADS.some(o => o !== h && sqrt(dot(sub(p, o.c), sub(p, o.c))) < o.r * 0.86)) continue;
+      const tone = rnd() < 0.2 ? (h.tone + 1) % 4 : h.tone;
+      const high = tops.every(q => dot(q, n) < 0.76);
+      if (high) tops.push(n);
+      floret(S, g, h, n, h.r * (high ? 0.43 : 0.36), tone, delay + 0.15 * (1 - dot(n, axis)), high);
+    }
+  });
+
+  /* leaves tucked between flowers and paper */
+  for (let i = 0; i < 10; i++) {
+    const a = (i + 0.3) / 10 * TAU + rand(-0.12, 0.12), L = rand(1.0, 1.16), W = L * 0.29, rise = rand(0.12, 0.3);
+    const d = [cos(a), 0, sin(a)], s = [-sin(a), 0, cos(a)], o = [d[0] * 0.95, 1.24, d[2] * 0.95];
+    const wide = u => W * Math.pow(max(0, sin(PI * Math.pow(clamp(u), 0.8))), 0.8) * (1 + 0.06 * sin(u * 40));
+    const f = (u, v) => add(add(add(o, d, u * L * 0.9), s, v * wide(u)), [0, 1, 0],
+      L * (rise * 1.6 * u - 0.42 * u * u) + 0.09 * abs(v) * sin(PI * clamp(u)));
+    S.patch(f, 8, 2, o, 0.9);
+    const nu = round(L / (g * 0.8));
+    for (let q = 0; q <= nu; q++) {
+      const u = mix(0.04, 0.98, q / nu), nv = max(1, round(2 * wide(u) / (g * 0.76)));
+      for (let j = 0; j < nv; j++) {
+        const v = nv === 1 ? 0 : mix(-0.95, 0.95, j / (nv - 1));
+        let n = normalOf(f, u, v); if (n[1] < 0) n = scale3(n, -1);
+        const vein = max(1 - smooth(0.03, 0.2, abs(v)), 0.7 * smooth(0.72, 1, sin((u * 1.1 - abs(v) * 0.28) * 34)));
+        S.glyph(f(u, v), n, scale3(mix3(LEAF, LEAF_LIT, vein), 0.72), o, 0.9 + u * 0.5 + rnd() * 0.2);
+      }
+    }
+  }
+
+  /* paper: a pleated cone with a pointed rim, plus a flared skirt under the knot */
+  const PLEATS = 11;
+  const paper = (a, t) => {
+    const saw = abs(((a / TAU * PLEATS) % 1 + 1) % 1 * 2 - 1);
+    const r = mix(0.17, 1.2, Math.pow(t, 0.78)) + (saw - 0.5) * 0.13 * t;
+    return [cos(a) * r, KNOT_Y + t * (0.8 + 0.17 * saw), sin(a) * r];
+  };
+  const skirt = (a, t) => {
+    const saw = abs(((a / TAU * PLEATS) % 1 + 1) % 1 * 2 - 1);
+    const r = 0.17 + t * 0.22 + (saw - 0.5) * 0.09 * t;
+    return [cos(a) * r, KNOT_Y - t * (0.23 + 0.06 * saw), sin(a) * r];
+  };
+  for (const [f, len, rad, dl] of [[paper, 1.3, 1.2, 0.45], [skirt, 0.34, 0.4, 0.4]]) {
+    const o = [0, KNOT_Y, 0];
+    S.patch((u, v) => f(u * TAU, (v + 1) / 2), PLEATS * 8, 7, o, dl);
+    const nt = round(len / (g * 0.86));
+    for (let i = 0; i <= nt; i++) {
+      const t = i / nt, around = f === paper ? mix(0.17, rad, Math.pow(t, 0.78)) : mix(0.17, rad, t);
+      const na = round(TAU * around / (g * 0.8));
+      for (let j = 0; j < na; j++) {
+        const a = (j + (i & 1) * 0.5) / na * TAU, e = 0.012, p = f(a, t);
+        let n = norm(cross(sub(f(a, t + e), p), sub(f(a + e, t), p)));
+        if (n[0] * cos(a) + n[2] * sin(a) < 0) n = scale3(n, -1);
+        const saw = abs(((a / TAU * PLEATS) % 1 + 1) % 1 * 2 - 1);
+        const crease = smooth(0.84, 1, saw) * 0.4, rim = smooth(0.955, 1, t) * 0.75;
+        S.glyph(p, norm(add(n, [0, 1, 0], 0.7)), scale3(PAPER, 0.62 + 0.3 * saw + crease + rim), o, dl + t * 0.7 + rnd() * 0.2);
+      }
+    }
+  }
+
+  /* spiral-tied stems: the way a florist makes a bouquet stand by itself */
+  for (let i = 0; i < 15; i++) {
+    const a = i / 15 * TAU, ring = i % 3 === 0 ? 0.62 : 1, r = 0.011;
+    const f = t => {
+      const q = a + (1 - t) * 0.9, k = mix(0.33 * ring, 0.09, Math.pow(t, 0.8));
+      return [cos(q) * k, t * KNOT_Y, sin(q) * k];
+    };
+    S.patch((u, v) => { const p = f(u), b = v * PI; return [p[0] + r * cos(b), p[1], p[2] + r * sin(b)]; }, 6, 6, f(0), 0);
+    const nt = round(0.72 / (g * 0.74));
+    for (let j = 0; j <= nt; j++) {
+      const t = j / nt, p = f(t);
+      S.glyph(p, norm([p[0], 0.05, p[2]]), scale3(STEM, mix(1.15, 0.7, t)), [p[0], 0, p[2]], t * 0.6 + rnd() * 0.15, 1.05);
+    }
+  }
+
+  /* ribbon: band, two loops, two tails, knot */
+  const strip = (f, len, wide, o, dl, shade) => {
+    S.patch(f, 12, 4, o, dl);
+    const gs = g * 0.86, nu = round(len / (gs * 0.8));
+    for (let i = 0; i <= nu; i++) {
+      const u = i / nu, nv = max(2, round(2 * wide(u) / (gs * 0.74)));
+      for (let j = 0; j < nv; j++) {
+        const v = mix(-0.95, 0.95, j / (nv - 1));
+        let n = normalOf(f, clamp(u, 0.02, 0.97), v); if (n[2] < 0) n = scale3(n, -1);
+        S.glyph(f(u, v), n, scale3(RIBBON, shade(u, v)), o, dl + u * 0.4 + rnd() * 0.15, 0.86);
+      }
+    }
+  };
+  const K = [0, KNOT_Y, 0.3];
+  S.patch((u, v) => [cos(u * TAU) * 0.215, KNOT_Y + v * 0.055, sin(u * TAU) * 0.215], 24, 1, [0, KNOT_Y, 0], 1.4);
+  for (let row = -1; row <= 1; row++) {
+    const n = round(TAU * 0.22 / (g * 0.72));
+    for (let i = 0; i < n; i++) {
+      const a = i / n * TAU;
+      S.glyph([cos(a) * 0.225, KNOT_Y + row * 0.045, sin(a) * 0.225], [cos(a), 0.1, sin(a)], scale3(RIBBON, 0.85), [0, KNOT_Y, 0], 1.4 + rnd() * 0.3, 0.86);
+    }
+  }
+  for (const s of [-1, 1]) {
+    const lw = u => 0.045 + 0.135 * Math.pow(max(0, sin(PI * Math.pow(clamp(u), 1.35) * 0.93)), 0.8);
+    strip((u, v) => [s * (0.03 + 0.52 * u), KNOT_Y + 0.17 * sin(u * 2.2) + v * lw(u), K[2] + 0.05 + 0.14 * sin(PI * clamp(u)) - 0.05 * v * v],
+      0.56, lw, K, 1.6, (u, v) => mix(0.55, 1.08, smooth(0, 0.55, u)) * (abs(v) > 0.8 || u > 0.9 ? 1.15 : 0.72 + 0.2 * cos(v * 9)));
+    const tw = u => 0.055 + 0.03 * u;
+    strip((u, v) => [s * (0.03 + 0.27 * u + 0.035 * sin(u * 7)) + v * tw(u), KNOT_Y - 0.47 * u - 0.05 * u * u * (1 - 2 * abs(v)) * -1, K[2] + 0.03 + 0.1 * u + 0.03 * sin(u * 6)],
+      0.52, tw, K, 1.75, (u, v) => (abs(v) > 0.8 ? 1.05 : 0.72) * mix(0.8, 1, u));
+  }
+  S.ball([0, KNOT_Y, K[2] + 0.06], 0.062, 1.5);
+  for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++)
+    S.glyph([x * g * 0.7, KNOT_Y + y * g * 0.8, K[2] + 0.13], [x * 0.4, y * 0.4, 1], RIBBON, K, 1.6, 0.9);
+  return S;
+}
+
+/* ───────────── the tag ───────────── */
+const TAG = { w: 1.92, h: 0.92, cut: 0.22, hole: [-0.8, 0] };
+function buildTag(g) {
+  seedRandom(7);
+  const S = new Shape(), W = TAG.w / 2, H = TAG.h / 2, cut = TAG.cut, step = g * 0.56, size = 0.68, o = [TAG.hole[0], 0, 0];
+  const inside = (x, y) => abs(x) <= W && abs(y) <= H && (x + W) + (H - abs(y)) >= cut;
+  S.patch((u, v) => {
+    const x = mix(-W, W, u), hh = min(H, H - cut + (x + W));
+    return [x, v * hh, 0];
+  }, 24, 1, o, 2.5);
+
+  /* the lettering is one pen line; digits are strung along it at even spacing */
+  const PEN = [
+    'M66 5C48 0 24 2 8 12', 'M38 5C36 40 32 74 24 94C19 105 7 103 5 93', 'M18 51C32 46 44 46 56 48',
+    'M90 46C72 42 63 62 65 78C67 97 86 100 96 88C106 74 104 50 90 46C94 55 105 57 116 50',
+    'M116 50C123 45 127 46 127 52C127 66 123 82 121 98', 'M124 74C130 56 140 44 153 49',
+    'M190 8C188 40 197 57 211 55C228 51 240 28 244 6', 'M244 6C240 46 232 90 218 116C209 131 194 129 196 117C200 104 224 95 243 86',
+    'M273 46C255 42 246 62 248 78C250 97 269 100 279 88C289 74 287 50 273 46C277 55 288 57 299 49',
+    'M299 49C295 68 293 97 309 97C324 96 332 72 336 48', 'M336 48C332 70 330 98 342 97C349 96 353 90 357 83'];
+  const k = (TAG.w - 0.54) / 352, pen = [];
+  for (const d of PEN) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', d);
+    const len = path.getTotalLength(), n = max(2, round(len * k / (g * 0.6)));
+    for (let i = 0; i <= n; i++) {
+      const q = path.getPointAtLength(len * i / n);
+      pen.push([(q.x - 5) * k - W + 0.34, (62 - q.y) * k]);
+    }
+  }
+  for (const [x, y] of pen)
+    S.glyph([x, y, 0.02], [0, 0, 0], PEARL, o, 2.7 + (x + W) * 0.5, 0.86);
+  const nx = round(TAG.w / step), ny = round(TAG.h / step);
+  for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) {
+    const x = mix(-W, W, i / nx), y = mix(-H, H, j / ny);
+    if (!inside(x, y)) continue;
+    const holeD = Math.hypot(x - TAG.hole[0], y - TAG.hole[1]);
+    if (holeD < 0.045) continue;
+    const edge = !inside(x - step, y) || !inside(x + step, y) || !inside(x, y - step) || !inside(x, y + step);
+    if (pen.some(q => Math.hypot(q[0] - x, q[1] - y) < g * 0.72)) continue;
+    const col = edge ? TAG_EDGE : holeD < 0.045 + step * 1.1 ? TAG_EDGE : scale3(TAG_FIELD, 0.8);
+    S.glyph([x, y, 0.004], [0, 0, 0], col, o, 2.5 + (x + W) * 0.35 + rnd() * 0.25, size);
+  }
+  return S;
+}
+
+/* ───────────── shaders ───────────── */
+const MOTION = `
+uniform mat4 uVP, uModel; uniform float uTime, uIntro, uMirror, uSway;
+float grow(float d){ float t = clamp((uIntro - d) / 1.5, 0., 1.); return 1. - pow(1. - t, 3.); }
+vec3 place(vec3 p){
+  p = (uModel * vec4(p, 1.)).xyz;
+  float k = uSway * p.y * p.y;
+  p.x += k * sin(uTime * .8 + p.y * .7) * .0055;
+  p.z += k * cos(uTime * .63 + p.x) * .004;
+  return p;
+}
+vec4 project(vec3 p){ p.y *= uMirror; return uVP * vec4(p, 1.); }`;
+
+const GLYPH_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNormal; layout(location=2) in vec3 aColor;
+layout(location=3) in vec3 aOrigin; layout(location=4) in vec3 aMisc;
+uniform vec3 uEye; uniform float uGlyph, uFocal;
+out vec4 vColor; flat out float vBit;
+${MOTION}
+float hash(float n){ return fract(sin(n * 127.1) * 43758.5453); }
+void main(){
+  float seed = aMisc.y, g = grow(aMisc.x);
+  vec3 p = place(mix(aOrigin, aPos, g));
+  float loose = 1. - g;
+  p += (vec3(hash(seed), hash(seed + 3.1), hash(seed + 7.7)) - .5) * loose * vec3(2.2, 1.4, 2.2);
+  p.y = max(p.y, 0.);
+  vec3 toEye = normalize(uEye - p);
+  float bright = 1.;
+  if (dot(aNormal, aNormal) > .01) {
+    vec3 n = normalize(mat3(uModel) * aNormal);
+    float key  = max(dot(n, normalize(vec3(-.5, .72, .58))) * .72 + .28, 0.);
+    float fill = max(dot(n, normalize(vec3(.85, .1, .35))), 0.);
+    float rim  = pow(1. - max(dot(n, toEye), 0.), 3.) * max(n.y + .35, 0.);
+    bright = .4 + key * key * 1.05 + fill * .24 + rim * .35;
+    if (uMirror < 0.) bright = mix(bright, 1.15, .55);   // the water sees the undersides; keep them lit
+  }
+  /* each digit flips on its own slow clock, with a brief flash */
+  float clock = uTime * (.12 + hash(seed + 1.7) * .3) + seed * 40.;
+  vBit = step(.5, hash(floor(clock) + seed * 91.));
+  float flash = exp(-fract(clock) * 14.) * uSway;
+  vec3 c = aColor * bright;
+  c += flash * .3 * (aColor + .12);
+  c = mix(c, vec3(.35, .55, 1.), loose * .5);
+  vColor = vec4(c, smoothstep(0., .25, g));
+  gl_Position = project(p + toEye * uGlyph * .4);
+  gl_PointSize = uGlyph * aMisc.z * uFocal / gl_Position.w;
+}`;
+
+const GLYPH_FS = `#version 300 es
+precision highp float;
+in vec4 vColor; flat in float vBit; uniform sampler2D uAtlas; uniform float uMirror; out vec4 o;
+void main(){
+  if (vColor.a < .01) discard;
+  vec2 q = gl_PointCoord; if (uMirror < 0.) q.y = 1. - q.y;
+  float a = smoothstep(.12, .72, texture(uAtlas, vec2((q.x + vBit) * .5, q.y)).r) * vColor.a;
+  o = vec4(min(vColor.rgb, 1.) * a, a);
+}`;
+
+const SOLID_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aOrigin; layout(location=2) in float aDelay;
+${MOTION}
+void main(){ gl_Position = project(place(mix(aOrigin, aPos, grow(aDelay)))); }`;
+const SOLID_FS = `#version 300 es
+precision highp float; out vec4 o; void main(){ o = vec4(0., 0., 0., 1.); }`;
+
+const QUAD_VS = `#version 300 es
+out vec2 uv; void main(){ uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2. - 1., 0., 1.); }`;
+
+/* black water: ripples and softness grow with distance from the waterline */
+const FLOOR_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o;
+uniform sampler2D uScene, uRefl; uniform float uLine, uTime, uAspect;
+void main(){
+  vec4 s = texture(uScene, uv);
+  float d = clamp((uLine + .03 - uv.y) / (uLine + .03), 0., 1.);
+  vec3 r = vec3(0.);
+  if (d > 0. && s.a < .99) {
+    float w = sin(uv.y * 150. / (.5 + d) + uTime * 1.1) * .6 + sin(uv.y * 67. - uTime * .7 + uv.x * 9.) * .4;
+    vec2 q = uv + vec2(w * .0042 * d / uAspect, w * .0014 * d);
+    float b = .0004 + .0052 * d * d, sum = 0.;
+    for (int y = -3; y <= 3; y++) for (int x = -1; x <= 1; x++) {
+      float k = exp(-float(y * y) * .22 - float(x * x) * .7);
+      r += texture(uRefl, q + vec2(float(x) * b * .55 / uAspect, float(y) * b)).rgb * k; sum += k;
+    }
+    r /= sum;
+    r *= vec3(.72, .84, 1.) * 1.15 * pow(1. - d, .85) * smoothstep(1., .75, d) * (1. + w * .16 * smoothstep(0., .4, d));
+  }
+  o = vec4(s.rgb + r * (1. - s.a), 1.);
+}`;
+const BLUR_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D uTex; uniform vec2 uDir;
+void main(){ vec3 c = vec3(0.); float s = 0.;
+  for (int i = -7; i <= 7; i++) { float k = exp(-float(i * i) / 18.); c += texture(uTex, uv + uDir * float(i)).rgb * k; s += k; }
+  o = vec4(c / s, 1.); }`;
+const FINAL_FS = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D uTex, uBloom;
+void main(){
+  vec3 c = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb, b = texture(uBloom, uv).rgb;
+  c += b * b * .9 + b * .16;
+  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))));
+  c += (n - .5) / 255. * step(.002, max(c.r, max(c.g, c.b)));
+  o = vec4(c, 1.);
+}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const { name } = gl.getActiveUniform(p, i); u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+const P = {
+  glyph: program(GLYPH_VS, GLYPH_FS), solid: program(SOLID_VS, SOLID_FS),
+  floor: program(QUAD_VS, FLOOR_FS), blur: program(QUAD_VS, BLUR_FS), final: program(QUAD_VS, FINAL_FS),
+};
+
+/* 0 and 1 are drawn as strokes, so they look the same on every machine */
+const atlas = (() => {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+  const x = c.getContext('2d');
+  x.fillStyle = '#000'; x.fillRect(0, 0, 256, 128);
+  x.strokeStyle = '#fff'; x.lineWidth = 19; x.lineCap = 'round'; x.lineJoin = 'round';
+  x.beginPath(); x.ellipse(64, 64, 27, 43, 0, 0, TAU); x.stroke();
+  x.beginPath(); x.moveTo(170, 40); x.lineTo(194, 21); x.lineTo(194, 107); x.moveTo(170, 107); x.lineTo(218, 107); x.stroke();
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, c);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+})();
+
+/* ───────────── buffers and targets ───────────── */
+function mesh(layout, stride) {
+  const vao = gl.createVertexArray(), vbo = gl.createBuffer();
+  gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  let off = 0;
+  layout.forEach((n, i) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, n, gl.FLOAT, false, stride * 4, off); off += n * 4; });
+  return { vao, n: 0, set(data, usage = gl.STATIC_DRAW) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo); gl.bufferData(gl.ARRAY_BUFFER, data, usage); this.n = data.length / stride;
+  } };
+}
+const glyphMesh = () => mesh([3, 3, 3, 3, 3], GF), solidMesh = () => mesh([3, 3, 1], SF);
+const bouquet = { g: glyphMesh(), s: solidMesh() }, tag = { g: glyphMesh(), s: solidMesh() }, string = glyphMesh();
+const emptyVAO = gl.createVertexArray();
+
+function target(depth) {
+  const t = { fb: gl.createFramebuffer(), tex: gl.createTexture(), rb: depth && gl.createRenderbuffer(), w: 0, h: 0 };
+  t.size = (w, h) => {
+    t.w = w; t.h = h;
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+    if (depth) {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, t.rb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, t.rb);
+    }
+  };
+  return t;
+}
+const T = { scene: target(true), refl: target(true), comp: target(false), b1: target(false), b2: target(false) };
+
+/* ───────────── framing ───────────── */
+const view = { glyph: 0 };
+function resize() {
+  const cw = max(1, innerWidth), ch = max(1, innerHeight), dpr = min(devicePixelRatio || 1, 2);
+  const w = round(cw * dpr), h = round(ch * dpr);
+  if (w === canvas.width && h === canvas.height && view.vp) return;
+  canvas.width = w; canvas.height = h;
+  const aspect = cw / ch, side = aspect >= 1.3;
+  const H = side ? 5.95 : max(7.8, 4.25 / aspect);           // world units visible top to bottom
+  const floorAt = side ? 0.37 : 0.34;
+  const cy = H * (0.5 - floorAt), cx = side ? 0.42 : 0, D = 12, t = H / 2 / D;
+  view.eye = [cx, cy + 1.1, D];
+  view.vp = mul(perspective(t, aspect, 4, 24), lookAt(view.eye, [cx, cy, 0]));
+  view.focal = h / 2 / t;
+  view.aspect = aspect;
+  view.line = (view.vp[13] / view.vp[15]) * 0.5 + 0.5;
+  view.side = side;
+  view.tag = side ? [2.68, 1.25, 0.75] : [0.3, 4.08, 0.5];
+  const perUnit = ch / H;                                     // css px per world unit
+  const px = clamp(perUnit * 0.04, dpr > 1 ? 4.6 : 6.2, 9);   // digits stay readable on any screen
+  const glyph = px / perUnit;
+  if (abs(glyph - view.glyph) / glyph > 0.04) {
+    view.glyph = glyph;
+    for (const [m, S] of [[bouquet, buildBouquet(glyph)], [tag, buildTag(glyph)]]) {
+      m.g.set(new Float32Array(S.g)); m.s.set(new Float32Array(S.s));
+    }
+  }
+  T.scene.size(w, h); T.refl.size(w, h); T.comp.size(w, h);
+  const qw = max(1, w >> 2), qh = max(1, h >> 2); T.b1.size(qw, qh); T.b2.size(qw, qh);
+}
+
+/* ───────────── turning it ───────────── */
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+let turn = 0, vel = 0, drag = null, lean = 0, leanTo = 0;
+canvas.addEventListener('pointerdown', e => { drag = e.clientX; vel = 0; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  leanTo = (e.clientX / innerWidth - 0.5) * 0.25;
+  if (drag === null) return;
+  vel = (e.clientX - drag) * 0.007; turn += vel; drag = e.clientX;
+});
+for (const ev of ['pointerup', 'pointercancel']) canvas.addEventListener(ev, () => { drag = null; });
+canvas.addEventListener('keydown', e => {
+  const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (!d) return;
+  e.preventDefault(); if (still.matches) turn += d * 0.15; else vel += d * 0.035;
+});
+
+/* the string is re-hung every frame between the ribbon and the tag */
+function hangString(knot, hole) {
+  const mid = !view.side ? [-2.9, 2, 1.1] : [mix(knot[0], hole[0], 0.55), min(knot[1], hole[1]) - 0.2, mix(knot[2], hole[2], 0.6) + 0.12];
+  const n = 44, d = new Float32Array(n * GF);
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1), a = mix3(knot, mid, t), b = mix3(mid, hole, t);
+    d.set([...mix3(a, b, t), 0, 0, 0, ...TAG_EDGE.map(c => c * 0.85), ...knot, 2.2 + t * 0.4, (i * 0.618) % 1, 0.72], i * GF);
+  }
+  string.set(d, gl.DYNAMIC_DRAW);
+}
+
+/* ───────────── frame ───────────── */
+function drawWorld(tgt, mirror, time, intro, sway, groups) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, tgt.fb); gl.viewport(0, 0, tgt.w, tgt.h);
+  gl.clearColor(0, 0, 0, 0); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  for (const kind of ['solid', 'glyph']) {
+    const { p, u } = P[kind], isGlyph = kind === 'glyph';
+    gl.useProgram(p);
+    gl.uniformMatrix4fv(u.uVP, false, view.vp);
+    gl.uniform1f(u.uTime, time); gl.uniform1f(u.uIntro, intro); gl.uniform1f(u.uMirror, mirror);
+    if (isGlyph) {
+      gl.depthMask(false); gl.enable(gl.BLEND); gl.blendEquation(gl.MAX);
+      gl.uniform3fv(u.uEye, view.eye); gl.uniform1f(u.uGlyph, view.glyph); gl.uniform1f(u.uFocal, view.focal);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, atlas); gl.uniform1i(u.uAtlas, 0);
+    }
+    for (const G of groups) {
+      const m = isGlyph ? G.g : G.s; if (!m) continue;
+      gl.uniformMatrix4fv(u.uModel, false, G.m); gl.uniform1f(u.uSway, G.sway * sway);
+      gl.bindVertexArray(m.vao); gl.drawArrays(isGlyph ? gl.POINTS : gl.TRIANGLES, 0, m.n);
+    }
+  }
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.depthMask(true);
+}
+function pass(prog, tgt, textures, uniforms) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, tgt ? tgt.fb : null);
+  gl.viewport(0, 0, tgt ? tgt.w : canvas.width, tgt ? tgt.h : canvas.height);
+  gl.useProgram(prog.p); gl.bindVertexArray(emptyVAO);
+  Object.entries(textures).forEach(([name, t], i) => {
+    gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.uniform1i(prog.u[name], i);
+  });
+  for (const [name, v] of Object.entries(uniforms))
+    Array.isArray(v) ? gl.uniform2fv(prog.u[name], v) : gl.uniform1f(prog.u[name], v);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+const IDENTITY = model(0, 0, [0, 0, 0]);
+let clock = 0, last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = last ? min((now - last) / 1000, 0.05) : 0; last = now;
+  resize();
+  const calm = still.matches;
+  if (!calm) {
+    clock += dt;
+    if (drag === null) { turn += vel * dt * 60; vel *= Math.pow(0.95, dt * 60); }
+    lean += (leanTo - lean) * (1 - Math.exp(-dt * 4));
+  }
+  const time = calm ? 0 : clock, intro = calm ? 99 : clock, sway = calm ? 0 : 1;
+  const angle = turn + (calm ? 0 : lean + 0.3 * sin(time * 0.28));
+
+  const bob = calm ? 0 : sin(time * 0.9) * 0.045, tilt = 0.09 + (calm ? 0 : sin(time * 0.7 + 1) * 0.035);
+  const tagM = model(calm ? -0.12 : -0.12 + sin(time * 0.55) * 0.2, tilt, add(view.tag, [0, bob, 0]));
+  const hx = TAG.hole[0], hole = [tagM[0] * hx + tagM[12], tagM[1] * hx + tagM[13], tagM[2] * hx + tagM[14]];
+  hangString([sin(angle) * 0.44, KNOT_Y, cos(angle) * 0.44], hole);
+
+  const groups = [
+    { ...bouquet, m: model(angle, 0, [0, 0, 0]), sway: 1 },
+    { g: string, m: IDENTITY, sway: 0 },
+    { ...tag, m: tagM, sway: 0 },
+  ];
+  drawWorld(T.scene, 1, time, intro, sway, groups);
+  drawWorld(T.refl, -0.8, time, intro, sway, groups);
+  pass(P.floor, T.comp, { uScene: T.scene, uRefl: T.refl }, { uLine: view.line, uTime: time, uAspect: view.aspect });
+  pass(P.blur, T.b1, { uTex: T.comp }, { uDir: [1.3 / T.b1.w, 0] });
+  pass(P.blur, T.b2, { uTex: T.b1 }, { uDir: [0, 1.3 / T.b1.h] });
+  pass(P.final, null, { uTex: T.comp, uBloom: T.b2 }, {});
+}
+canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+canvas.addEventListener('webglcontextrestored', () => location.reload());
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
